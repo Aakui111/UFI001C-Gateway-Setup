@@ -10,11 +10,26 @@
 
 最后做成了这个单文件安装包。
 
+## ⚠️ 前提：UFI001C 必须先刷机，本仓库不提供刷机
+
+**原厂固件的 UFI001C 用不了这个 EXE。**
+
+原厂是安卓，它发的热点没法桥到 USB，Windows 侧也拿不到一块能用的网卡。整条链路里最重的一步是把板子刷掉：
+
+- 原厂 Android → **OpenStick Debian 11 Bullseye**（MSM8916，内核 `5.15.0-handsomekernel+`，aarch64）；
+- 刷机走 EDL + lk2nd Fastboot：先做整机 eMMC 备份，再写 OpenStick GPT、Debian rootfs、UFI001C 专用 boot 镜像，最后推 32 个 modem / WCNSS / MBA 固件到 `/lib/firmware/`；
+- 刷完还要修 USB gadget：HandsomeMod 的 `gc_rndis.c` 定义了 `f_os_desc` 却没传给 `usb_create_function`，RNDIS 接口的 `compatible_id` 是 8 个 NUL，Windows 认不出，报 Code 28。必须在 `gc -e` 绑定 UDC **之前**把 `RNDIS` / `5162001` 写进 `os_desc/interface.rndis`；
+- 再用 NetworkManager 建三个配置：`br0` 网桥、`usb0` 做网桥从属、`wlan0` 做 AP，把 `wlan0` 和 `usb0` 桥在一起。
+
+**刷机不可逆。** OpenStick 会重写 GPT 和整条引导链，原厂安卓不再兼容；唯一能回滚的是刷机前那份整机 eMMC 镜像，外加与之匹配的 loader。没有这份备份就别动手。
+
+这套流程和产物**不在本仓库**。仓库里的 EXE 只做 Windows 那一半。
+
 ## 它是什么
 
-在没有 MyPublicWiFi 的 Windows 10/11 x64 电脑上，用一个 EXE 建立手机经 UFI001C 上网的通路：
+在已经刷好机的 UFI001C 和一台 Windows 10/11 x64 电脑之间，用一个 EXE 建立手机上网通路：
 
-手机 → UFI001C（USB RNDIS）→ 自写 x86 网关 → Intel AX101 Wi-Fi → 公网。
+手机 → UFI001C 的 AP（`wlan0`）→ `br0` → `usb0` → USB RNDIS → 自写 x86 网关 → Intel AX101 Wi-Fi → 公网。
 
 不用 ICS，不改 AX101 的 IP／路由／DNS，不附带 MPW、ADB 或任何热点软件。
 
@@ -29,6 +44,8 @@
 
 ## 它做什么
 
+只做 Windows 侧，不碰板子：
+
 - 按需安装原厂 **x64 `ndisrd` 3.4.0.1** 与配套 **x86 `ndisapi.dll`**，部署自己的 x86 网关进程；
 - 注册 `UfiGatewaySvc`，自动启动，以低权限 LocalService 运行；
 - 仅在确认下游缺少 `192.168.5.1/24` 且不冲突时添加该地址，并登记撤回方式；
@@ -36,9 +53,16 @@
 
 ## 使用前提
 
+**Windows 侧**
+
 - Windows 10/11 x64，具备 Intel AX101 无线网卡；
-- UFI001C 已配好桥接热点，手机侧走 USB RNDIS；
 - 电脑先能通过 AX101 正常上网。
+
+**UFI001C 侧**（需自行完成，见上面的刷机前提）
+
+- 已刷 OpenStick Debian，`wlan0` 与 `usb0` 都桥在 `br0` 上且 `carrier=1`；
+- AP 已能发射并接受手机接入；
+- USB 插上电脑后，Windows 设备管理器里出现正常的 RNDIS 网卡（不是带感叹号的 Code 28）。
 
 ## 从源码重建
 
@@ -66,10 +90,12 @@ python -I -B -X utf8 source/standalone/build_setup.py --dll <path-to-ndisapi.dll
 
 ## 已知限制
 
+- 只覆盖 Windows 那一半。刷机、gadget 修复、板端桥接都要自己做。
 - 不是就地升级工具：已装旧版网关、同名服务、旧安装目录，或已有不同／不完整的 WinpkFilter 时，安装器会拒绝覆盖。
 - 安装器本身**没有发布者代码签名**，Windows 会提示未知发布者。
 - WinpkFilter 是全系统网络组件，Windows 没有可靠的独占引用证明，因此卸载和安装失败回滚会**保留已注册的驱动**，即使它最初由本包装入。这是为了避免误删其他软件可能共用的驱动。
 - 应用日志 110 只代表私网侧已就绪，不代表手机能上公网。
+- 实测在这套硬件上手机侧下行约 1 MB/s 量级，瓶颈在 UFI 的无线下行路径，不在网关流表。
 
 ## 隐私说明
 
