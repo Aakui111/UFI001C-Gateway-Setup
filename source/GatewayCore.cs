@@ -15,7 +15,7 @@ namespace UfiGateway
         public int DnsPort = 53;
         public int DnsFallbackPort = 53;
         public int DnsTimeoutMilliseconds = 700;
-        public int FlowLimit = 512;
+        public int FlowLimit = 1024;
         public byte[] PrivateMac;
     }
 
@@ -24,8 +24,9 @@ namespace UfiGateway
         private const int EthernetHeaderLength = 14;
         private const int Ipv4HeaderLength = 20;
         private const int TcpMss = 1360;
-        private const int TcpWindowLimit = 32768;
-        private const int DefaultMaximumFlows = 512;
+        private const int TcpWindowLimit = 65535;
+        private const int DefaultMaximumFlows = 1024;
+        private const int MaximumFlowsPerClient = 512;
         private const int MaximumConcurrentDnsQueries = 8;
         private const int MaximumDnsMessageLength = 4096;
         private const int SocketWorkerStackSize = 128 * 1024;
@@ -37,10 +38,19 @@ namespace UfiGateway
         private const uint SubnetMask = 0xFFFFFF00;
         private const uint SubnetBase = 0xC0A80500;
 
+        private enum TcpFlowFailureKind
+        {
+            WorkerStart,
+            UpstreamConnect,
+            UpstreamSend,
+            UpstreamReceive
+        }
+
         private readonly object _sync = new object();
         private readonly object _emitSync = new object();
         private readonly object _logSync = new object();
         private readonly Dictionary<string, Flow> _flows = new Dictionary<string, Flow>();
+        private readonly Dictionary<string, int> _clientFlowCounts = new Dictionary<string, int>();
         private readonly Dictionary<string, DhcpLease> _leases = new Dictionary<string, DhcpLease>();
         private readonly Dictionary<string, UdpFlow> _udpFlows = new Dictionary<string, UdpFlow>();
         private readonly Dictionary<string, DnsQuery> _dnsQueries = new Dictionary<string, DnsQuery>();
@@ -60,6 +70,8 @@ namespace UfiGateway
         private int _flowPeak;
         private long _tcpLimitRejected;
         private long _udpLimitRejected;
+        private long _tcpClientLimitRejected;
+        private long _udpClientLimitRejected;
         private long _udpQueueRejected;
         private long _dnsLimitRejected;
         private long _dnsFallbacks;
@@ -70,6 +82,15 @@ namespace UfiGateway
 
         private long _tcpRetransmitted;
         private long _tcpRetryDeferred;
+        private long _tcpClientResets;
+        private long _tcpConnectTimeouts;
+        private long _tcpIdleTimeouts;
+        private long _tcpRetryLimitClosures;
+        private long _tcpWorkerStartFailures;
+        private long _tcpUpstreamConnectFailures;
+        private long _tcpUpstreamSendFailures;
+        private long _tcpUpstreamReceiveFailures;
+        private long _tcpUpstreamFins;
         private long _socketWorkersActive;
         private long _socketWorkersStarted;
         private long _socketWorkerStartFailures;
@@ -109,7 +130,7 @@ namespace UfiGateway
             if (config.DnsTimeoutMilliseconds < 100 || config.DnsTimeoutMilliseconds > 5000)
                 throw new ArgumentOutOfRangeException("config", "DNS timeout must be between 100 and 5000 ms.");
             if (config.FlowLimit < 1 || config.FlowLimit > DefaultMaximumFlows)
-                throw new ArgumentOutOfRangeException("config", "FlowLimit must be between 1 and 512.");
+                throw new ArgumentOutOfRangeException("config", "FlowLimit must be between 1 and 1024.");
             _dnsPort = config.DnsPort;
             _dnsFallbackPort = config.DnsFallbackPort;
             _dnsTimeoutMilliseconds = config.DnsTimeoutMilliseconds;
@@ -223,6 +244,13 @@ namespace UfiGateway
 
                     if (connectTimeout || idleTimeout || retryLimit)
                     {
+                        if (connectTimeout)
+                            Interlocked.Increment(ref _tcpConnectTimeouts);
+                        else if (retryLimit)
+                            Interlocked.Increment(ref _tcpRetryLimitClosures);
+                        else
+                            Interlocked.Increment(ref _tcpIdleTimeouts);
+
                         if (flow.Connected)
                             output.Add(BuildTcpFrame(flow.ClientMac, flow.RemoteIp, flow.ClientIp,
                                 flow.RemotePort, flow.ClientPort, flow.ServerNext, flow.ClientNext,
@@ -328,7 +356,7 @@ namespace UfiGateway
             lock (_sync)
             {
                 return String.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "tcpFlows={0}; udpFlows={1}; totalFlows={2}; peakFlows={3}; flowLimit={4}; tcpRejected={5}; udpRejected={6}; dnsFlows={7}; dnsRejected={8}; dnsFallbacks={9}; dnsServFailovers={10}; dnsTimeouts={11}; dnsCancelled={12}; leases={13}; disposed={14}; tcpRetransmitted={15}; tcpRetryDeferred={16}; socketWorkersActive={17}; socketWorkersStarted={18}; socketWorkerStartFailures={19}",
+                    "tcpFlows={0}; udpFlows={1}; totalFlows={2}; peakFlows={3}; flowLimit={4}; tcpRejected={5}; udpRejected={6}; dnsFlows={7}; dnsRejected={8}; dnsFallbacks={9}; dnsServFailovers={10}; dnsTimeouts={11}; dnsCancelled={12}; leases={13}; disposed={14}; tcpRetransmitted={15}; tcpRetryDeferred={16}; socketWorkersActive={17}; socketWorkersStarted={18}; socketWorkerStartFailures={19}; tcpClientResets={20}; tcpConnectTimeouts={21}; tcpIdleTimeouts={22}; tcpRetryLimitClosures={23}; tcpWorkerStartFailures={24}; tcpUpstreamConnectFailures={25}; tcpUpstreamSendFailures={26}; tcpUpstreamReceiveFailures={27}; tcpUpstreamFins={28}; tcpClientLimitRejected={29}; udpClientLimitRejected={30}; perClientFlowLimit={31}",
                     _flows.Count, _udpFlows.Count, _flows.Count + _udpFlows.Count, _flowPeak, _flowLimit,
                     Interlocked.Read(ref _tcpLimitRejected), Interlocked.Read(ref _udpLimitRejected),
                     _dnsQueries.Count, Interlocked.Read(ref _dnsLimitRejected), Interlocked.Read(ref _dnsFallbacks),
@@ -336,7 +364,13 @@ namespace UfiGateway
                     Interlocked.Read(ref _disposedDnsQueries), _leases.Count, _disposed ? "true" : "false",
                     Interlocked.Read(ref _tcpRetransmitted), Interlocked.Read(ref _tcpRetryDeferred),
                     Interlocked.Read(ref _socketWorkersActive), Interlocked.Read(ref _socketWorkersStarted),
-                    Interlocked.Read(ref _socketWorkerStartFailures));
+                    Interlocked.Read(ref _socketWorkerStartFailures), Interlocked.Read(ref _tcpClientResets),
+                    Interlocked.Read(ref _tcpConnectTimeouts), Interlocked.Read(ref _tcpIdleTimeouts),
+                    Interlocked.Read(ref _tcpRetryLimitClosures), Interlocked.Read(ref _tcpWorkerStartFailures),
+                    Interlocked.Read(ref _tcpUpstreamConnectFailures), Interlocked.Read(ref _tcpUpstreamSendFailures),
+                    Interlocked.Read(ref _tcpUpstreamReceiveFailures), Interlocked.Read(ref _tcpUpstreamFins),
+                    Interlocked.Read(ref _tcpClientLimitRejected), Interlocked.Read(ref _udpClientLimitRejected),
+                    MaximumFlowsPerClient);
             }
         }
 
@@ -360,6 +394,7 @@ namespace UfiGateway
                     if (flow.Socket != null) sockets.Add(flow.Socket);
                 }
                 _flows.Clear();
+                _clientFlowCounts.Clear();
                 _leases.Clear();
 
                 foreach (UdpFlow flow in _udpFlows.Values)
@@ -548,6 +583,11 @@ namespace UfiGateway
                         Interlocked.Increment(ref _udpLimitRejected);
                         return true;
                     }
+                    if (!HasClientFlowCapacityLocked(ip.SourceMac))
+                    {
+                        Interlocked.Increment(ref _udpClientLimitRejected);
+                        return true;
+                    }
                     if (_publicAddress == null)
                     {
                         SafeLog("UDP datagram dropped: PublicIp is not configured.");
@@ -555,6 +595,7 @@ namespace UfiGateway
                     }
                     flow = new UdpFlow();
                     flow.Key = key;
+                    flow.ClientKey = MacKey(ip.SourceMac);
                     flow.ClientMac = ip.SourceMac;
                     flow.ClientIp = ip.Source;
                     flow.ClientPort = sourcePort;
@@ -564,6 +605,7 @@ namespace UfiGateway
                     flow.LastActivityUtc = DateTime.UtcNow;
                     flow.Active = true;
                     _udpFlows.Add(key, flow);
+                    IncrementClientFlowCountLocked(flow.ClientKey);
                     RecordFlowPeakLocked();
                     startWorker = true;
                 }
@@ -740,6 +782,13 @@ namespace UfiGateway
                                 sourcePort, destinationPort, sequence, acknowledgement, flags, payloadLength));
                             logMessage = "TCP flow rejected at configured capacity.";
                         }
+                        else if (!HasClientFlowCapacityLocked(ip.SourceMac))
+                        {
+                            Interlocked.Increment(ref _tcpClientLimitRejected);
+                            output.Add(BuildUntrackedReset(ip.SourceMac, ip.Source, ip.Destination,
+                                sourcePort, destinationPort, sequence, acknowledgement, flags, payloadLength));
+                            logMessage = "TCP flow rejected at per-client capacity.";
+                        }
                         else if (_publicAddress == null)
                         {
                             output.Add(BuildUntrackedReset(ip.SourceMac, ip.Source, ip.Destination,
@@ -750,6 +799,7 @@ namespace UfiGateway
                         {
                             flow = new Flow();
                             flow.Key = key;
+                            flow.ClientKey = MacKey(ip.SourceMac);
                             flow.ClientMac = ip.SourceMac;
                             flow.ClientIp = ip.Source;
                             flow.ClientPort = sourcePort;
@@ -765,6 +815,7 @@ namespace UfiGateway
                             flow.LastActivityUtc = flow.CreatedUtc;
                             flow.Active = true;
                             _flows.Add(key, flow);
+                            IncrementClientFlowCountLocked(flow.ClientKey);
                             RecordFlowPeakLocked();
                             startConnect = true;
                             logMessage = "TCP connect started: " + FlowDescription(flow);
@@ -785,6 +836,7 @@ namespace UfiGateway
 
                     if ((flags & 0x04) != 0)
                     {
+                        Interlocked.Increment(ref _tcpClientResets);
                         closeSocket = RemoveFlowLocked(flow);
                         logMessage = "TCP flow reset by client: " + FlowDescription(flow);
                     }
@@ -925,7 +977,7 @@ namespace UfiGateway
                     if (!_flows.TryGetValue(key, out flow)) flow = null;
                 }
                 if (flow != null && !TryStartSocketWorker(delegate() { StartConnect(flow); }))
-                    FailFlow(flow, "Socket worker could not start for TCP connect worker", true);
+                    FailFlow(flow, "Socket worker could not start for TCP connect worker", true, TcpFlowFailureKind.WorkerStart);
             }
             if (startSender)
             {
@@ -935,7 +987,7 @@ namespace UfiGateway
                     if (!_flows.TryGetValue(key, out flow)) flow = null;
                 }
                 if (flow != null && !TryStartSocketWorker(delegate() { SendToSocketLoop(flow); }))
-                    FailFlow(flow, "Socket worker could not start for TCP send worker", true);
+                    FailFlow(flow, "Socket worker could not start for TCP send worker", true, TcpFlowFailureKind.WorkerStart);
             }
             if (logMessage != null) SafeLog(logMessage);
             if (resetUnknown) SafeLog("TCP packet without a matching SYN received a reset.");
@@ -1076,7 +1128,7 @@ namespace UfiGateway
             catch (Exception ex)
             {
                 if (socket != null) CloseSocket(socket);
-                FailFlow(flow, "TCP connect failed: " + ex.Message, true);
+                FailFlow(flow, "TCP connect failed: " + ex.Message, true, TcpFlowFailureKind.UpstreamConnect);
             }
         }
 
@@ -1088,7 +1140,7 @@ namespace UfiGateway
             }
             catch (Exception ex)
             {
-                FailFlow(flow, "TCP connect failed: " + ex.Message, true);
+                FailFlow(flow, "TCP connect failed: " + ex.Message, true, TcpFlowFailureKind.UpstreamConnect);
                 return;
             }
 
@@ -1128,9 +1180,9 @@ namespace UfiGateway
 
             EmitFrames(output);
             if (startReceiver && !TryStartSocketWorker(delegate() { ReceiveFromSocketLoop(flow); }))
-                FailFlow(flow, "Socket worker could not start for TCP receive worker", true);
+                FailFlow(flow, "Socket worker could not start for TCP receive worker", true, TcpFlowFailureKind.WorkerStart);
             if (startSender && !TryStartSocketWorker(delegate() { SendToSocketLoop(flow); }))
-                FailFlow(flow, "Socket worker could not start for TCP send worker", true);
+                FailFlow(flow, "Socket worker could not start for TCP send worker", true, TcpFlowFailureKind.WorkerStart);
             SafeLog("TCP connect established: " + FlowDescription(flow));
         }
 
@@ -1199,7 +1251,7 @@ namespace UfiGateway
                 }
                 catch (Exception ex)
                 {
-                    FailFlow(flow, "TCP upstream send failed: " + ex.Message, true);
+                    FailFlow(flow, "TCP upstream send failed: " + ex.Message, true, TcpFlowFailureKind.UpstreamSend);
                     return;
                 }
 
@@ -1256,7 +1308,7 @@ namespace UfiGateway
                     if (ex.SocketErrorCode == SocketError.TimedOut ||
                         ex.SocketErrorCode == SocketError.WouldBlock)
                         continue;
-                    FailFlow(flow, "TCP upstream receive failed: " + ex.Message, true);
+                    FailFlow(flow, "TCP upstream receive failed: " + ex.Message, true, TcpFlowFailureKind.UpstreamReceive);
                     return;
                 }
                 catch (ObjectDisposedException)
@@ -1265,7 +1317,7 @@ namespace UfiGateway
                 }
                 catch (Exception ex)
                 {
-                    FailFlow(flow, "TCP upstream receive failed: " + ex.Message, true);
+                    FailFlow(flow, "TCP upstream receive failed: " + ex.Message, true, TcpFlowFailureKind.UpstreamReceive);
                     return;
                 }
 
@@ -1275,6 +1327,7 @@ namespace UfiGateway
                     if (!flow.Active || !_flows.ContainsKey(flow.Key)) return;
                     if (received == 0)
                     {
+                        Interlocked.Increment(ref _tcpUpstreamFins);
                         flow.ServerFinPending = true;
                         PumpUpstreamLocked(flow, output);
                         Monitor.PulseAll(_sync);
@@ -1293,7 +1346,7 @@ namespace UfiGateway
             }
         }
 
-        private void FailFlow(Flow flow, string reason, bool sendReset)
+        private void FailFlow(Flow flow, string reason, bool sendReset, TcpFlowFailureKind failureKind)
         {
             Socket socket = null;
             byte[] reset = null;
@@ -1313,7 +1366,25 @@ namespace UfiGateway
             }
             if (socket != null) CloseSocket(socket);
             if (reset != null) EmitFrame(reset);
-            if (removed) SafeLog(reason + ": " + FlowDescription(flow));
+            if (removed)
+            {
+                switch (failureKind)
+                {
+                    case TcpFlowFailureKind.WorkerStart:
+                        Interlocked.Increment(ref _tcpWorkerStartFailures);
+                        break;
+                    case TcpFlowFailureKind.UpstreamConnect:
+                        Interlocked.Increment(ref _tcpUpstreamConnectFailures);
+                        break;
+                    case TcpFlowFailureKind.UpstreamSend:
+                        Interlocked.Increment(ref _tcpUpstreamSendFailures);
+                        break;
+                    case TcpFlowFailureKind.UpstreamReceive:
+                        Interlocked.Increment(ref _tcpUpstreamReceiveFailures);
+                        break;
+                }
+                SafeLog(reason + ": " + FlowDescription(flow));
+            }
         }
 
         private int GetOutstandingPayloadBytes(Flow flow)
@@ -1347,7 +1418,10 @@ namespace UfiGateway
         {
             Flow current;
             if (_flows.TryGetValue(flow.Key, out current) && Object.ReferenceEquals(current, flow))
+            {
                 _flows.Remove(flow.Key);
+                DecrementClientFlowCountLocked(flow.ClientKey);
+            }
             flow.Active = false;
             Monitor.PulseAll(_sync);
             return flow.Socket;
@@ -1486,7 +1560,10 @@ namespace UfiGateway
         {
             UdpFlow current;
             if (_udpFlows.TryGetValue(flow.Key, out current) && Object.ReferenceEquals(current, flow))
+            {
                 _udpFlows.Remove(flow.Key);
+                DecrementClientFlowCountLocked(flow.ClientKey);
+            }
             flow.Active = false;
             Monitor.PulseAll(_sync);
             return flow.Socket;
@@ -1824,6 +1901,27 @@ namespace UfiGateway
                 mac[3].ToString("X2") + mac[4].ToString("X2") + mac[5].ToString("X2");
         }
 
+        private bool HasClientFlowCapacityLocked(byte[] mac)
+        {
+            int count;
+            return !_clientFlowCounts.TryGetValue(MacKey(mac), out count) || count < MaximumFlowsPerClient;
+        }
+
+        private void IncrementClientFlowCountLocked(string clientKey)
+        {
+            int count;
+            _clientFlowCounts.TryGetValue(clientKey, out count);
+            _clientFlowCounts[clientKey] = count + 1;
+        }
+
+        private void DecrementClientFlowCountLocked(string clientKey)
+        {
+            int count;
+            if (clientKey == null || !_clientFlowCounts.TryGetValue(clientKey, out count)) return;
+            if (count <= 1) _clientFlowCounts.Remove(clientKey);
+            else _clientFlowCounts[clientKey] = count - 1;
+        }
+
         private static byte[] BroadcastMac()
         {
             return new byte[] { 255, 255, 255, 255, 255, 255 };
@@ -1897,6 +1995,7 @@ namespace UfiGateway
         private sealed class Flow
         {
             public string Key;
+            public string ClientKey;
             public byte[] ClientMac;
             public uint ClientIp;
             public int ClientPort;
@@ -1971,6 +2070,7 @@ namespace UfiGateway
         private sealed class UdpFlow
         {
             public string Key;
+            public string ClientKey;
             public byte[] ClientMac;
             public uint ClientIp;
             public int ClientPort;
