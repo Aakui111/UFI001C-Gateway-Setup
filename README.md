@@ -1,6 +1,19 @@
-# UFI001C 独立网关 · x64 Windows 单文件安装包
+# 一种低成本共享寰宇 giwifi 的方法
 
-在没有 MyPublicWiFi 的 Windows 10/11 x64 电脑上，用一个 EXE 建立手机经 UFI001C 热点上网的通路：
+## 心路历程
+
+天下苦 giwifi 的设备限制久矣。
+
+一台电脑只能自己上网，手机想用就得另想办法——这种事在宿舍里天天发生。
+
+所以我把高中时买的随身 Wi-Fi 翻出来用上了：它是 UFI001C，本身能开热点，但没有自己的上行。我把它接在 Windows 电脑上，写了一个网关进程，让手机的流量从 UFI001C 进来，再由电脑的 Intel AX101 转发出去。
+
+最后做成了这个单文件安装包。
+
+## 它是什么
+
+在没有 MyPublicWiFi 的 Windows 10/11 x64 电脑上，用一个 EXE 建立手机经 UFI001C 上网的通路：
+
 手机 → UFI001C（USB RNDIS）→ 自写 x86 网关 → Intel AX101 Wi-Fi → 公网。
 
 不用 ICS，不改 AX101 的 IP／路由／DNS，不附带 MPW、ADB 或任何热点软件。
@@ -26,7 +39,6 @@
 - Windows 10/11 x64，具备 Intel AX101 无线网卡；
 - UFI001C 已配好桥接热点，手机侧走 USB RNDIS；
 - 电脑先能通过 AX101 正常上网。
-
 
 ## 从源码重建
 
@@ -65,4 +77,4 @@ python -I -B -X utf8 source/standalone/build_setup.py --dll <path-to-ndisapi.dll
 
 ## 许可证
 
-源码采用 [MIT](LICENSE)。内嵌的第三方驱动组件除外，详见上面的授权提示。
+源码采用 [MIT](LICENSE)。内嵌的第三方驱动组件除外，详见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
