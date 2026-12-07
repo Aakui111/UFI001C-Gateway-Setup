@@ -1,6 +1,8 @@
 # UFI001C Gateway source snapshot
 
-This private source tree builds the single-file x64 installer and its offline tests. The matching verified installer is at the repository root.
+This source tree builds the single-file x64 installer and its offline tests. The matching verified installer is at the repository root.
+
+Licensed under the MIT license; see the repository-root `LICENSE` file. The MIT grant covers this source tree only. The bundled WinpkFilter 3.4.0.1 driver components embedded in the installer EXE are third-party works under the original vendor's terms and are **not** covered by it — read the root `README.md` before redistributing the EXE.
 
 ## Rebuild
 
@@ -14,4 +16,4 @@ Build and offline tests do not replace clean-machine install, Windows restart, p
 
 ## Privacy
 
-Machine-specific adapter IDs, captured test MAC/XID values and the local MPW DLL path are replaced with synthetic or portable values in this uploaded snapshot. The installer defines `UFI_STANDALONE`; the excluded legacy console branch is not used. No license grant is made here; follow third-party WinpkFilter redistribution terms.
+Machine-specific adapter IDs, captured test MAC/XID values and the local MPW DLL path are replaced with synthetic or portable values in this uploaded snapshot. The installer defines `UFI_STANDALONE`; the excluded legacy console branch is not used.
