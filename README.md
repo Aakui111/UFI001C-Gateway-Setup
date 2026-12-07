@@ -94,6 +94,19 @@ python -I -B -X utf8 source/standalone/build_setup.py --dll <path-to-ndisapi.dll
 
 这几项尚未全部完成，请不要把本项目当作已验证的生产工具。
 
+## 这套东西是怎么来的
+
+不是从零设计出来的。板子先被刷成了 Linux，才轮到 Windows 这一半。
+
+**刷机那一半在另一个仓库**：[UFI001C-OpenStick-Flash-Log](https://github.com/Aakui111/UFI001C-OpenStick-Flash-Log) —— 原厂固件探明、EDL 整机备份、GPT 与 rootfs 刷写、USB gadget 从 Code 28 到能用的三个根因、板端桥接、12 条踩坑记录。
+
+几个关键节点：
+
+- **原厂是安卓**，热点没法桥到 USB，Windows 侧拿不到能用的网卡。整条链路断在第一步。
+- **刷机不可逆**。OpenStick 重写 GPT 和引导链，唯一回滚是刷前那份 3.79 GB 整机 eMMC 镜像 + 匹配 loader。
+- **RNDIS 报 Code 28**，因为 HandsomeMod 的 `gc_rndis.c` 定义了 OS 描述符却没传给 `usb_create_function`，函数级 `compatible_id` 是 8 个 NUL。必须在 `gc -e` 绑 UDC **之前**写进去。
+- **改错 gadget 脚本那次**，ADB / RNDIS / USB 节点同时消失，板子彻底失联。回滚保护是 `systemd-run` 临时 timer，断电即失效——那不是兜底。
+
 ## 已知限制
 
 - 只覆盖 Windows 那一半。刷机、gadget 修复、板端桥接都要自己做。
