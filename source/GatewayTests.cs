@@ -473,6 +473,162 @@ namespace UfiGateway
             }
         }
 
+        private static void TestTcpTimeoutReasonCounters()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = new byte[] { 2, 0, 0, 4, 5, 6 } };
+            using (GatewayCore core = new GatewayCore(delegate(byte[] frame) { return true; }, config, null))
+            {
+                System.Collections.IDictionary flows = SeedRetryFlows(core, 2, 0);
+                object connectFlow = flows["offline-retry-0"];
+                object idleFlow = flows["offline-retry-1"];
+                DateTime old = DateTime.UtcNow.AddSeconds(-130);
+                connectFlow.GetType().GetField("Connected").SetValue(connectFlow, false);
+                connectFlow.GetType().GetField("CreatedUtc").SetValue(connectFlow, DateTime.UtcNow.AddSeconds(-20));
+                connectFlow.GetType().GetField("LastActivityUtc").SetValue(connectFlow, old);
+                idleFlow.GetType().GetField("LastActivityUtc").SetValue(idleFlow, old);
+                core.Tick();
+                string stats = core.GetStats();
+                Check(flows.Count == 0, "connect and idle timeout flows are removed");
+                Check(stats.Contains("tcpConnectTimeouts=1; tcpIdleTimeouts=1; tcpRetryLimitClosures=0"),
+                    "connect and idle timeouts have independent cumulative counters");
+            }
+        }
+
+        private static void TestTcpRetryLimitClosure()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = new byte[] { 2, 0, 0, 4, 5, 6 } };
+            int emitted = 0;
+            using (GatewayCore core = new GatewayCore(delegate(byte[] frame) { emitted++; return true; }, config, null))
+            {
+                System.Collections.IDictionary flows = SeedRetryFlows(core, 1, 1);
+                object flow = flows["offline-retry-0"];
+                System.Collections.IList sent = (System.Collections.IList)flow.GetType().GetField("Sent").GetValue(flow);
+                sent[0].GetType().GetField("Retries").SetValue(sent[0], 10);
+                core.Tick();
+                string stats = core.GetStats();
+                Check(flows.Count == 0 && emitted == 1,
+                    "retry-limit closure removes the stalled flow and sends one reset");
+                Check(stats.Contains("tcpRetryLimitClosures=1") &&
+                    stats.Contains("tcpConnectTimeouts=0; tcpIdleTimeouts=0"),
+                    "retry-limit reset is distinguished from connect and idle timeouts");
+            }
+        }
+
+        private static void TestTcpFailureKindCounters()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = new byte[] { 2, 0, 0, 4, 5, 6 } };
+            string[] kinds = { "WorkerStart", "UpstreamConnect", "UpstreamSend", "UpstreamReceive" };
+            string[] counters = { "tcpWorkerStartFailures=1", "tcpUpstreamConnectFailures=1",
+                "tcpUpstreamSendFailures=1", "tcpUpstreamReceiveFailures=1" };
+            using (GatewayCore core = new GatewayCore(delegate(byte[] frame) { return true; }, config, null))
+            {
+                System.Collections.IDictionary flows = SeedRetryFlows(core, kinds.Length, 0);
+                Type kindType = typeof(GatewayCore).GetNestedType("TcpFlowFailureKind", System.Reflection.BindingFlags.NonPublic);
+                System.Reflection.MethodInfo failFlow = typeof(GatewayCore).GetMethod("FailFlow", Hidden);
+                for (int i = 0; i < kinds.Length; i++)
+                {
+                    object kind = Enum.Parse(kindType, kinds[i]);
+                    failFlow.Invoke(core, new object[] { flows["offline-retry-" + i], "offline test", true, kind });
+                }
+                string stats = core.GetStats();
+                for (int i = 0; i < counters.Length; i++)
+                    Check(stats.Contains(counters[i]), "TCP flow failure category is reported without endpoint data: " + kinds[i]);
+            }
+        }
+
+        private static void TestTcpClientResetCounter()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = new byte[] { 2, 0, 0, 4, 5, 6 } };
+            using (GatewayCore core = new GatewayCore(delegate(byte[] frame) { return true; }, config, null))
+            {
+                const uint clientIp = 0xC0A805A0, remoteIp = 0xC0000201;
+                const int clientPort = 20000, remotePort = 443;
+                System.Collections.IDictionary flows = SeedRetryFlows(core, 1, 0);
+                object flow = flows["offline-retry-0"];
+                System.Reflection.MethodInfo flowKey = typeof(GatewayCore).GetMethod("FlowKey",
+                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+                string key = (string)flowKey.Invoke(null, new object[] { clientIp, clientPort, remoteIp, remotePort });
+                flows.Remove("offline-retry-0");
+                flow.GetType().GetField("Key").SetValue(flow, key);
+                flows.Add(key, flow);
+                System.Reflection.MethodInfo build = typeof(GatewayCore).GetMethod("BuildTcpFrame", Hidden);
+                byte[] rst = (byte[])build.Invoke(core, new object[] {
+                    new byte[] { 2, 0, 0, 1, 2, 3 }, clientIp, remoteIp,
+                    clientPort, remotePort, 0U, 0U, (byte)0x04, null, false, 0
+                });
+                bool handled = core.HandleFrame(rst);
+                Check(handled && flows.Count == 0 && core.GetStats().Contains("tcpClientResets=1"),
+                    "client RST is counted separately from gateway-initiated flow closures");
+            }
+        }
+
+        private static void TestTcpUpstreamFinCounter()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = new byte[] { 2, 0, 0, 4, 5, 6 } };
+            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            try
+            {
+                using (TcpClient client = new TcpClient())
+                {
+                    client.Connect(IPAddress.Loopback, ((IPEndPoint)listener.LocalEndpoint).Port);
+                    using (TcpClient peer = listener.AcceptTcpClient())
+                    using (GatewayCore core = new GatewayCore(delegate(byte[] frame) { return true; }, config, null))
+                    {
+                        System.Collections.IDictionary flows = SeedRetryFlows(core, 1, 0);
+                        object flow = flows["offline-retry-0"];
+                        flow.GetType().GetField("Established").SetValue(flow, true);
+                        flow.GetType().GetField("Socket").SetValue(flow, client.Client);
+                        peer.Close();
+                        System.Reflection.MethodInfo receive = typeof(GatewayCore).GetMethod("ReceiveFromSocketLoop", Hidden);
+                        receive.Invoke(core, new object[] { flow });
+                        Check(core.GetStats().Contains("tcpUpstreamFins=1"),
+                            "normal upstream FIN is distinguished from a TCP reset/error");
+                    }
+                }
+            }
+            finally { listener.Stop(); }
+        }
+
+        private static void TestFlowAdmissionLimits()
+        {
+            GatewayConfig config = new GatewayConfig { PrivateMac = ServerMac, FlowLimit = 1024 };
+            List<byte[]> output = new List<byte[]>();
+            using (GatewayCore core = new GatewayCore(config, output.Add, null))
+            {
+                string stats = core.GetStats();
+                Check(stats.Contains("flowLimit=1024") && stats.Contains("perClientFlowLimit=512"),
+                    "default flow capacity is 1024 globally and 512 per client");
+
+                System.Reflection.MethodInfo macKey = typeof(GatewayCore).GetMethod("MacKey", Hidden | System.Reflection.BindingFlags.Static);
+                System.Reflection.MethodInfo canAdd = typeof(GatewayCore).GetMethod("HasClientFlowCapacityLocked", Hidden);
+                System.Reflection.MethodInfo increment = typeof(GatewayCore).GetMethod("IncrementClientFlowCountLocked", Hidden);
+                System.Reflection.MethodInfo decrement = typeof(GatewayCore).GetMethod("DecrementClientFlowCountLocked", Hidden);
+                System.Collections.IDictionary counts = (System.Collections.IDictionary)
+                    typeof(GatewayCore).GetField("_clientFlowCounts", Hidden).GetValue(core);
+                byte[] first = ClientMac;
+                byte[] second = { 2, 0, 0, 9, 8, 7 };
+                string firstKey = (string)macKey.Invoke(null, new object[] { first });
+                string secondKey = (string)macKey.Invoke(null, new object[] { second });
+
+                Check((bool)canAdd.Invoke(core, new object[] { first }), "client has capacity before its first flow");
+                increment.Invoke(core, new object[] { firstKey });
+                Check((int)counts[firstKey] == 1, "accepted flow increments its client count");
+                decrement.Invoke(core, new object[] { firstKey });
+                Check(!counts.Contains(firstKey), "closed flow releases its client count");
+
+                counts[firstKey] = 512;
+                Check(!(bool)canAdd.Invoke(core, new object[] { first }), "client at 512 flows is capped");
+                Check((bool)canAdd.Invoke(core, new object[] { second }), "another client retains independent capacity");
+            }
+
+            config.FlowLimit = 1025;
+            bool rejected = false;
+            try { using (new GatewayCore(config, output.Add, null)) { } }
+            catch (ArgumentOutOfRangeException) { rejected = true; }
+            Check(rejected, "configured global cap cannot exceed 1024");
+        }
+
         private static void TestHealthReportThrottle()
         {
             long next = 0, interval = 15 * System.Diagnostics.Stopwatch.Frequency;
@@ -495,6 +651,9 @@ namespace UfiGateway
         {
             try
             {
+                int flowAdmissionAssertions = assertions;
+                TestFlowAdmissionLimits();
+                Console.WriteLine("SELFTEST_FLOW_ADMISSION_PASS assertions=" + (assertions - flowAdmissionAssertions));
 #if UFI_STANDALONE
                 int prior = assertions;
                 GatewaySettingsTests.Run(Check);
@@ -506,6 +665,13 @@ namespace UfiGateway
                 TestTcpRetryRejected(false);
                 TestTcpRetryRejected(true);
                 TestTcpRetryAcknowledgedDuringEmit();
+                int closeAssertions = assertions;
+                TestTcpTimeoutReasonCounters();
+                TestTcpRetryLimitClosure();
+                TestTcpFailureKindCounters();
+                TestTcpClientResetCounter();
+                TestTcpUpstreamFinCounter();
+                Console.WriteLine("SELFTEST_TCP_CLOSE_DIAGNOSTICS_PASS assertions=" + (assertions - closeAssertions));
                 Console.WriteLine("SELFTEST_TCP_RETRY_PASS assertions=" + (assertions - retryAssertions) +
                     " flows=512 outstanding_segments=12800 burst=512 capacity=1024 (offline)");
                 TestHealthReportThrottle();
