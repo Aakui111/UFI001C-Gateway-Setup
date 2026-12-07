@@ -30,3 +30,7 @@
 ## 安装器代码签名
 
 本项目安装器**没有**发布者代码签名。内嵌的 `ndisapi.dll` 也没有内嵌签名，其完整性通过固定 SHA-256 校验。`ndisrd.sys` 与 `ndisrd.cat` 在目标机按 Windows 离线信任链检查。
+
+## 相关项目
+
+刷机那边的完整历程（板子从原厂安卓刷成 OpenStick Debian）：[UFI001C-OpenStick-Flash-Log](https://github.com/Aakui111/UFI001C-OpenStick-Flash-Log)
