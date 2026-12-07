@@ -23,7 +23,13 @@
 
 **刷机不可逆。** OpenStick 会重写 GPT 和整条引导链，原厂安卓不再兼容；唯一能回滚的是刷机前那份整机 eMMC 镜像，外加与之匹配的 loader。没有这份备份就别动手。
 
-这套流程和产物**不在本仓库**。仓库里的 EXE 只做 Windows 那一半。
+这套流程和产物**不在本仓库**，单独放在配套仓库：
+
+### 👉 [UFI001C-OpenStick-Flash-Log](https://github.com/Aakui111/UFI001C-OpenStick-Flash-Log)
+
+那份记录里有硬件基线、EDL 整机备份、GPT 与 rootfs 刷写、USB gadget 从 Code 28 到能用的三个根因、板端桥接，以及踩过的坑和至今没解决的问题。
+
+仓库里的 EXE 只做 Windows 那一半。
 
 ## 它是什么
 
